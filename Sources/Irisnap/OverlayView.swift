@@ -1,8 +1,8 @@
 import AppKit
 
-/// 单块屏幕上的遮罩视图：显示冻结画面、处理圈选/移动/缩放。
+/// 单块屏幕上的遮罩视图：显示冻结画面、处理圈选/移动/缩放与标注。
 /// 坐标系为左上原点（isFlipped），与 CGImage 像素坐标方向一致。
-final class OverlayView: NSView {
+final class OverlayView: NSView, NSTextFieldDelegate {
     struct Edges: OptionSet {
         let rawValue: Int
         static let left = Edges(rawValue: 1)
@@ -17,6 +17,7 @@ final class OverlayView: NSView {
         case creating(start: CGPoint)
         case moving(origin: CGRect, start: CGPoint)
         case resizing(edges: Edges, origin: CGRect, start: CGPoint)
+        case drawing(tool: Tool, start: CGPoint)
     }
 
     static let accent = NSColor(srgbRed: 0.10, green: 0.68, blue: 0.10, alpha: 1)  // 微信绿
@@ -33,10 +34,23 @@ final class OverlayView: NSView {
     /// 选区是由单击（而非拖拽）产生的；紧接着的第二击视为“双击截全屏”
     private var selectedByClick = false
 
+    // 标注状态
+    private var activeTool: Tool?
+    private var toolSize: ToolSize = .medium
+    private var toolColor: NSColor = Palette.colors[0]
+    private var strokePoints: [CGPoint] = []
+    private var textField: NSTextField?
+    private lazy var mosaicImage: NSImage? = {
+        guard let pixelated = Pixelator.pixelate(image, blockPixels: 10 * pixelScale) else { return nil }
+        return NSImage(cgImage: pixelated, size: bounds.size)
+    }()
+
     private let imageView = ImageLayerView()
+    private let canvas = AnnotationCanvas()
     private let maskView = MaskView()
     private let sizeLabel = NSTextField(labelWithString: "")
     private let toolbar = ToolbarView()
+    private let options = ToolOptionsView()
 
     init(frame: CGRect, image: CGImage, windowRects: [CGRect]) {
         self.image = image
@@ -45,8 +59,11 @@ final class OverlayView: NSView {
 
         imageView.frame = bounds
         imageView.setImage(image)
+        canvas.frame = bounds
+        canvas.mosaicSource = { [weak self] in self?.mosaicImage }
         maskView.frame = bounds
         addSubview(imageView)
+        addSubview(canvas)
         addSubview(maskView)
 
         sizeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -57,9 +74,18 @@ final class OverlayView: NSView {
         addSubview(sizeLabel)
 
         toolbar.isHidden = true
+        toolbar.onSelectTool = { [weak self] tool in self?.toggleTool(tool) }
+        toolbar.onUndo = { [weak self] in self?.undo() }
         toolbar.onCancel = { [weak self] in self?.session?.cancel() }
         toolbar.onConfirm = { [weak self] in self?.confirm() }
         addSubview(toolbar)
+
+        options.isHidden = true
+        options.size = toolSize
+        options.color = toolColor
+        options.onSize = { [weak self] s in self?.toolSize = s; self?.styleTextField() }
+        options.onColor = { [weak self] c in self?.toolColor = c; self?.styleTextField() }
+        addSubview(options)
 
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -93,8 +119,12 @@ final class OverlayView: NSView {
 
     func clearSelection() {
         guard selection != nil else { return }
+        endTextEditing(commit: false)
         selection = nil
         selectedByClick = false
+        activeTool = nil
+        canvas.annotations = []
+        canvas.current = nil
         mode = .idle
         refresh()
     }
@@ -112,6 +142,54 @@ final class OverlayView: NSView {
         selection = s
         selectedByClick = false
         refresh()
+    }
+
+    private func toggleTool(_ tool: Tool) {
+        endTextEditing(commit: true)
+        activeTool = activeTool == tool ? nil : tool
+        selectedByClick = false
+        refresh()
+    }
+
+    private func undo() {
+        if textField != nil {
+            endTextEditing(commit: false)
+        } else if !canvas.annotations.isEmpty {
+            canvas.annotations.removeLast()
+        }
+        refresh()
+    }
+
+    // MARK: - 导出
+
+    /// 裁剪冻结画面并合成标注，返回最终图片
+    func renderResult(rect: CGRect) -> CGImage? {
+        endTextEditing(commit: true)
+        let scale = pixelScale
+        let pixelRect = CGRect(x: rect.minX * scale, y: rect.minY * scale,
+                               width: rect.width * scale, height: rect.height * scale).integral
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let cropped = image.cropping(to: pixelRect) else { return nil }
+        guard !canvas.annotations.isEmpty else { return cropped }
+
+        let w = cropped.width, h = cropped.height
+        let space = cropped.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cropped }
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // 切换到视图坐标：y 向下、单位为点、原点为选区左上角
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -pixelRect.minX / scale, y: -pixelRect.minY / scale)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        for a in canvas.annotations {
+            a.draw(mosaicSource: { [weak self] in self?.mosaicImage }, canvasSize: bounds.size)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage() ?? cropped
     }
 
     // MARK: - 鼠标
@@ -133,10 +211,24 @@ final class OverlayView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeKey()
-        window?.makeFirstResponder(self)
         let p = location(event)
+        let wasEditingText = textField != nil
+        endTextEditing(commit: true)
+        window?.makeFirstResponder(self)
 
-        if event.clickCount >= 2 {
+        // 标注：工具激活时，在选区内按下即开始绘制
+        if let tool = activeTool, let s = selection, s.contains(p) {
+            if tool == .text {
+                if !wasEditingText { beginTextEditing(at: p) }
+                return
+            }
+            mode = .drawing(tool: tool, start: p)
+            strokePoints = [p]
+            canvas.current = makeAnnotation(tool: tool, start: p, end: p)
+            return
+        }
+
+        if event.clickCount >= 2, activeTool == nil {
             if selectedByClick || session?.hasSelection != true {
                 // 双击：截取整块屏幕
                 session?.finish(from: self, rect: bounds)
@@ -152,7 +244,7 @@ final class OverlayView: NSView {
             let edges = edges(at: p)
             if !edges.isEmpty {
                 mode = .resizing(edges: edges, origin: s, start: p)
-            } else if s.contains(p) {
+            } else if s.contains(p), activeTool == nil {
                 mode = .moving(origin: s, start: p)
             }
             return
@@ -191,6 +283,12 @@ final class OverlayView: NSView {
             if edges.contains(.bottom) { maxY += dy }
             let r = CGRect(x: min(minX, maxX), y: min(minY, maxY), width: abs(maxX - minX), height: abs(maxY - minY))
             selection = r.intersection(bounds).rounded
+        case .drawing(let tool, let start):
+            guard let s = selection else { return }
+            let q = CGPoint(x: min(max(p.x, s.minX), s.maxX), y: min(max(p.y, s.minY), s.maxY))
+            if tool == .pen || tool == .mosaic { strokePoints.append(q) }
+            canvas.current = makeAnnotation(tool: tool, start: start, end: q)
+            return
         }
         refresh()
         updateCursor(at: p)
@@ -210,6 +308,10 @@ final class OverlayView: NSView {
                 mode = .idle
                 session?.refreshHover()
             }
+        case .drawing:
+            if let a = canvas.current, Self.isMeaningful(a) { canvas.annotations.append(a) }
+            canvas.current = nil
+            strokePoints = []
         default:
             break
         }
@@ -219,13 +321,117 @@ final class OverlayView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // 有选区：清除选区；没有选区：退出截图
+        // 编辑文字 → 结束编辑；有工具 → 取消工具；有选区 → 清除选区；否则退出截图
+        if textField != nil {
+            endTextEditing(commit: true)
+            return
+        }
+        if activeTool != nil {
+            activeTool = nil
+            refresh()
+            return
+        }
         if session?.hasSelection == true {
             session?.views.forEach { $0.clearSelection() }
             session?.refreshHover()
         } else {
             session?.cancel()
         }
+    }
+
+    // MARK: - 标注
+
+    private func makeAnnotation(tool: Tool, start: CGPoint, end: CGPoint) -> Annotation? {
+        switch tool {
+        case .rectangle: return .rectangle(Self.rect(start, end), toolColor, toolSize.lineWidth)
+        case .ellipse: return .ellipse(Self.rect(start, end), toolColor, toolSize.lineWidth)
+        case .arrow: return .arrow(start, end, toolColor, toolSize.lineWidth)
+        case .pen: return .pen(strokePoints, toolColor, toolSize.lineWidth)
+        case .mosaic: return .mosaic(strokePoints, toolSize.mosaicWidth)
+        case .text: return nil
+        }
+    }
+
+    private static func isMeaningful(_ a: Annotation) -> Bool {
+        switch a {
+        case let .rectangle(r, _, _), let .ellipse(r, _, _): return r.width >= 3 && r.height >= 3
+        case let .arrow(a, b, _, _): return hypot(b.x - a.x, b.y - a.y) >= 4
+        case .pen, .mosaic, .text: return true
+        }
+    }
+
+    private func beginTextEditing(at p: CGPoint) {
+        guard let s = selection else { return }
+        let field = NSTextField(string: "")
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.isEditable = true
+        field.isSelectable = true
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
+        field.delegate = self
+        field.target = self
+        field.action = #selector(textFieldEntered)
+        field.wantsLayer = true
+        field.layer?.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        field.layer?.borderWidth = 1
+        textField = field
+        styleTextField()
+        let h = field.frame.height
+        let origin = CGPoint(x: min(p.x, s.maxX - 40), y: min(max(s.minY, p.y - h / 2), s.maxY - h))
+        field.setFrameOrigin(origin)
+        addSubview(field, positioned: .below, relativeTo: sizeLabel)
+        window?.makeFirstResponder(field)
+    }
+
+    /// 根据当前颜色 / 字号更新编辑中的文字框
+    private func styleTextField() {
+        guard let field = textField else { return }
+        let font = Annotation.textFont(size: toolSize.fontSize)
+        field.font = font
+        field.textColor = toolColor
+        (field.currentEditor() as? NSTextView)?.insertionPointColor = toolColor
+        resizeTextField()
+    }
+
+    private func resizeTextField() {
+        guard let field = textField else { return }
+        let font = field.font ?? Annotation.textFont(size: toolSize.fontSize)
+        let text = field.stringValue.isEmpty ? " " : field.stringValue
+        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
+        let height = ceil(font.ascender - font.descender + font.leading) + 4
+        var width = max(60, ceil(textWidth) + 16)
+        if let s = selection { width = min(width, max(40, s.maxX - field.frame.minX)) }
+        field.setFrameSize(CGSize(width: width, height: height))
+    }
+
+    func controlTextDidChange(_ obj: Notification) { resizeTextField() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(cancelOperation(_:)) {  // Esc：结束编辑
+            endTextEditing(commit: true)
+            return true
+        }
+        return false
+    }
+
+    @objc private func textFieldEntered() { endTextEditing(commit: true) }
+
+    private func endTextEditing(commit: Bool) {
+        guard let field = textField else { return }
+        textField = nil
+        let text = field.stringValue
+        let origin = CGPoint(x: field.frame.minX + 2, y: field.frame.minY + 1)
+        field.delegate = nil
+        field.removeFromSuperview()
+        if window?.firstResponder == nil || window?.firstResponder is NSTextView {
+            window?.makeFirstResponder(self)
+        }
+        if commit, !text.trimmingCharacters(in: .whitespaces).isEmpty {
+            canvas.annotations.append(.text(text, origin, toolColor, toolSize.fontSize))
+        }
+        refresh()
     }
 
     // MARK: - 键盘
@@ -244,20 +450,26 @@ final class OverlayView: NSView {
         case 125: selected?.nudge(dx: 0, dy: step)
         case 126: selected?.nudge(dx: 0, dy: -step)
         default:
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c" {
-                selected?.confirm()
-            } else {
-                super.keyDown(with: event)
-            }
+            super.keyDown(with: event)
         }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c" {
-            session?.views.first { $0.selection != nil }?.confirm()
-            return true
+        // 编辑文字时把 ⌘C / ⌘Z 等交给文字框
+        guard textField == nil, event.modifierFlags.contains(.command) else {
+            return super.performKeyEquivalent(with: event)
         }
-        return super.performKeyEquivalent(with: event)
+        let selected = session?.views.first { $0.selection != nil }
+        switch event.charactersIgnoringModifiers {
+        case "c":
+            selected?.confirm()
+            return true
+        case "z":
+            selected?.undo()
+            return true
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
     }
 
     // MARK: - 命中测试 & 光标
@@ -273,7 +485,7 @@ final class OverlayView: NSView {
     }
 
     private func updateCursor(at p: CGPoint) {
-        if !toolbar.isHidden, toolbar.frame.contains(p) {
+        if (!toolbar.isHidden && toolbar.frame.contains(p)) || (!options.isHidden && options.frame.contains(p)) {
             NSCursor.arrow.set()
             return
         }
@@ -284,7 +496,7 @@ final class OverlayView: NSView {
         case .resizing(let edges, _, _):
             Self.resizeCursor(for: edges).set()
             return
-        case .pressing, .creating:
+        case .pressing, .creating, .drawing:
             NSCursor.crosshair.set()
             return
         case .idle:
@@ -292,6 +504,10 @@ final class OverlayView: NSView {
         }
         guard let s = selection else {
             NSCursor.crosshair.set()
+            return
+        }
+        if let tool = activeTool, s.contains(p) {
+            (tool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
             return
         }
         let e = edges(at: p)
@@ -326,9 +542,12 @@ final class OverlayView: NSView {
 
     // MARK: - 绘制
 
-    private var isInteracting: Bool {
-        if case .idle = mode { return false }
-        return true
+    /// 调整选区时隐藏工具栏（绘制标注时保持显示）
+    private var hidesToolbar: Bool {
+        switch mode {
+        case .pressing, .creating, .moving, .resizing: return true
+        case .idle, .drawing: return false
+        }
     }
 
     private func refresh() {
@@ -339,6 +558,7 @@ final class OverlayView: NSView {
             return true
         }()
         maskView.update(highlight: rect, showHandles: showHandles)
+        canvas.clipRect = selection
 
         // 尺寸提示（像素）
         if let rect {
@@ -355,19 +575,40 @@ final class OverlayView: NSView {
             sizeLabel.isHidden = true
         }
 
+        toolbar.selectedTool = activeTool
+        toolbar.canUndo = !canvas.annotations.isEmpty || textField != nil
+
         // 工具栏：选区右下方，放不下则放上方，再不行放到选区内部
-        if let s = selection, !isInteracting {
-            let size = toolbar.frame.size
-            let gap: CGFloat = 6
-            var y = s.maxY + gap
-            if y + size.height > bounds.height { y = s.minY - size.height - gap }
-            if y < 0 { y = s.maxY - size.height - gap }
-            let x = min(max(0, s.maxX - size.width), bounds.width - size.width)
-            toolbar.setFrameOrigin(CGPoint(x: x, y: y))
-            toolbar.isHidden = false
-        } else {
+        guard let s = selection, !hidesToolbar else {
             toolbar.isHidden = true
+            options.isHidden = true
+            return
         }
+        let gap: CGFloat = 6
+        let size = toolbar.frame.size
+        var y = s.maxY + gap
+        let below = y + size.height <= bounds.height
+        if !below { y = s.minY - size.height - gap }
+        if y < 0 { y = s.maxY - size.height - gap }
+        let x = min(max(0, s.maxX - size.width), bounds.width - size.width)
+        toolbar.setFrameOrigin(CGPoint(x: x, y: y))
+        toolbar.isHidden = false
+
+        // 选项面板：紧贴工具栏，优先在其下方
+        guard let tool = activeTool else {
+            options.isHidden = true
+            return
+        }
+        options.showsColors = tool.usesColor
+        options.size = toolSize
+        options.color = toolColor
+        let oh = options.frame.height
+        var oy = toolbar.frame.maxY + 4
+        if !below || oy + oh > bounds.height { oy = toolbar.frame.minY - oh - 4 }
+        if oy < 0 { oy = toolbar.frame.maxY + 4 }
+        let ox = min(max(0, toolbar.frame.minX), bounds.width - options.frame.width)
+        options.setFrameOrigin(CGPoint(x: ox, y: oy))
+        options.isHidden = false
     }
 
     private static func rect(_ a: CGPoint, _ b: CGPoint) -> CGRect {
@@ -471,49 +712,4 @@ private final class MaskView: NSView {
         }
         handles.path = hp
     }
-}
-
-/// 选区下方的工具栏：取消 / 完成
-final class ToolbarView: NSView {
-    var onCancel: (() -> Void)?
-    var onConfirm: (() -> Void)?
-
-    init() {
-        super.init(frame: CGRect(x: 0, y: 0, width: 84, height: 36))
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.97, alpha: 1).cgColor
-        layer?.cornerRadius = 6
-        layer?.borderColor = NSColor(white: 0, alpha: 0.15).cgColor
-        layer?.borderWidth = 0.5
-
-        let cancel = ToolbarButton(symbol: "xmark", tip: "取消 (Esc)", tint: .systemRed)
-        cancel.target = self
-        cancel.action = #selector(cancelClicked)
-        let confirm = ToolbarButton(symbol: "checkmark", tip: "完成并复制 (↩ / 双击)", tint: OverlayView.accent)
-        confirm.target = self
-        confirm.action = #selector(confirmClicked)
-        cancel.frame = CGRect(x: 6, y: 4, width: 34, height: 28)
-        confirm.frame = CGRect(x: 44, y: 4, width: 34, height: 28)
-        addSubview(cancel)
-        addSubview(confirm)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    @objc private func cancelClicked() { onCancel?() }
-    @objc private func confirmClicked() { onConfirm?() }
-}
-
-private final class ToolbarButton: NSButton {
-    convenience init(symbol: String, tip: String, tint: NSColor) {
-        self.init(frame: .zero)
-        let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?.withSymbolConfiguration(config)
-        imagePosition = .imageOnly
-        isBordered = false
-        contentTintColor = tint
-        toolTip = tip
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
