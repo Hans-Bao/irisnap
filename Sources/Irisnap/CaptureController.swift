@@ -108,15 +108,9 @@ final class CaptureSession {
 
     func finish(from view: OverlayView, rect: CGRect) {
         guard !ended else { return }
-        let image = view.image
-        let sx = CGFloat(image.width) / view.bounds.width
-        let sy = CGFloat(image.height) / view.bounds.height
-        let pixelRect = CGRect(x: rect.minX * sx, y: rect.minY * sy,
-                               width: rect.width * sx, height: rect.height * sy).integral
-            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let cropped = image.cropping(to: pixelRect)
+        let result = view.renderResult(rect: rect)  // 裁剪 + 合成标注
         end()
-        if let cropped { Clipboard.copy(cropped, pointSize: rect.size) }
+        if let result { Clipboard.copy(result, pointSize: rect.size) }
     }
 
     private func end() {
