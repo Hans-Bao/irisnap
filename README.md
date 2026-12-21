@@ -55,3 +55,14 @@ scripts/                   构建、签名、打包、图标生成脚本
 - [ ] 保存到文件（自定义目录、时间戳命名）
 - [ ] 放大镜取色
 - [ ] 钉在桌面、文字识别（OCR）、截图历史
+
+## 许可协议
+
+Irisnap 采用 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权：
+
+- ✅ 允许个人使用、学习研究、非营利组织使用，以及在上述范围内修改和分发
+- ❌ **任何商业用途**（包括在公司内部用于商业业务、集成进商业产品、付费分发等）**须事先获得作者书面授权**
+
+如需商业授权，请通过 [GitHub Issues](https://github.com/Hans-Bao/irisnap/issues) 联系作者 [@Hans-Bao](https://github.com/Hans-Bao)。
+
+Copyright © 2026 Hans-Bao. All rights reserved except as granted under the license above.

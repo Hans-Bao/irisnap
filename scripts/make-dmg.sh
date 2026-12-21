@@ -11,6 +11,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp -R build/Irisnap.app "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
+cp LICENSE.md "$STAGE/LICENSE.md"
 
 rm -f "$DMG"
 hdiutil create -volname "Irisnap" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
